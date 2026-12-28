@@ -1,0 +1,10 @@
+{
+  "kind": "evm_contracts",
+  "contracts": [
+    {
+      "contract": "TimeLockMerkleDropH15",
+      "constructorArgs": []
+    }
+  ],
+  "notes": "Contracts-only Sepolia launch of one standalone contract, TimeLockMerkleDropH15 (symbol TLMD15, totalSupply 0): Hour 15 of 24 of the Secret Santa (#simsanta) hourly Time-Lock Merkle Drop for cee.wtf, 'Hour 15 - Thirty Binary Slots for Twenty-Six Morse Letters'. It is a non-token, time-locked Merkle claim vault: no token, no pool, no fees, no pause, no proxy, no upgrade path. The constructor takes no arguments, is not payable, reads no chain state and cannot revert on block.timestamp, so constructorArgs is empty. Everything is a compile-time constant: DROP_HOUR = 15, UNLOCK_AT = 1798704000 (2026-12-31T08:00:00Z), EXPIRES_AT = 1798790400 (2027-01-01T08:00:00Z, an exact 86400-second window), MERKLE_ROOT = 0x2480f0db2c27316ba2779093adaf1c2b8e693f75b4a95f2af80003274d6525a2. Because the brief requires zero constructor arguments, the owner is also a constant rather than a $owner argument: OWNER = 0x293a101C65A367263141E0F354f1c6fCD190CEf3, the launch's owner. It is never msg.sender (the factory) or tx.origin, and it cannot be transferred or renounced. claim(index, leaf, proof) reverts NotYetUnlocked before UNLOCK_AT, DropExpired at or after EXPIRES_AT, AlreadyClaimed for a used index and InvalidProof for a failed proof; otherwise it sets the index in a packed bitmap, stores claimant, leaf and uint64(block.timestamp), and emits DropClaimed. A claim moves no value. verifyLeaf uses OpenZeppelin MerkleProof.verify(proof, MERKLE_ROOT, leaf) and additionally refuses an empty proof, so the public root cannot be presented as its own leaf. The only privileged function is sweepAfterExpiry(address payable to): OWNER only, nonReentrant, only when block.timestamp >= EXPIRES_AT, sending the whole native ETH balance to a non-zero recipient. The contract accepts optional ETH through receive(); the launch itself sends none, and ETH sent there stays until the owner sweeps it after expiry. Views: name, symbol, totalSupply, owner, OWNER, isWindowOpen, isClaimed, claimedBitMapWord, claimRecord, verifyLeaf."
+}
