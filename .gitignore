@@ -1,0 +1,6 @@
+# Foundry build output
+out/
+cache/
+broadcast/
+# Worker scratch space (never delivered)
+test/scratch/
