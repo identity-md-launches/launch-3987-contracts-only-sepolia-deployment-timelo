@@ -33,6 +33,14 @@ contract TimeLockMerkleDropH15WalletGasTest is DropFixture, WalletGas {
         assertEq(drop.claimedBitMapWord(0), 1 | (1 << 29));
     }
 
+    /// @dev The shortest claim there is, on the unmodified bytecode: no sibling to hash.
+    function test_EmptyProofClaimAtWalletGas() public {
+        vm.warp(UNLOCK_AT);
+        bytes memory data = abi.encodeCall(live.claim, (0, LIVE_ROOT, new bytes32[](0)));
+        assertSameAtWalletGas(sender, address(live), data);
+        assertFalse(live.isClaimed(0), "the gas search must leave no trace");
+    }
+
     function _claimAtWalletGas(uint256 index) private {
         bytes32 leaf = leaves[index];
         bytes32[] memory proof = _proof(index);

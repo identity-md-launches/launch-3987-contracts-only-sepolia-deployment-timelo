@@ -11,7 +11,9 @@ import {RefundingReceiver} from "./utils/RefundingReceiver.sol";
 contract CustodyHandler is Test {
     TimeLockMerkleDropH15 private immutable VAULT;
     address private immutable OWNER;
+    uint256 private immutable UNLOCK;
     uint256 private immutable EXPIRY;
+    bytes32 private immutable ROOT;
     address payable private immutable TREASURY;
     address payable private immutable REFUNDER;
 
@@ -21,16 +23,26 @@ contract CustodyHandler is Test {
     uint256 public callbacks;
     bool public unexpectedOutcome;
 
+    /// @dev Both ends of a bitmap word, its neighbours, and the last possible index.
+    uint256[5] public indices = [uint256(0), 1, 255, 256, type(uint256).max];
+    uint256 public claims;
+    mapping(uint256 index => address) public claimantOf;
+    mapping(uint256 index => uint256) public claimedAtOf;
+
     constructor(
         TimeLockMerkleDropH15 vault,
         address owner,
+        uint256 unlock,
         uint256 expiry,
+        bytes32 root,
         address payable treasury,
         RefundingReceiver receiver
     ) {
         VAULT = vault;
         OWNER = owner;
+        UNLOCK = unlock;
         EXPIRY = expiry;
+        ROOT = root;
         TREASURY = treasury;
         REFUNDER = payable(address(receiver));
     }
@@ -45,6 +57,38 @@ contract CustodyHandler is Test {
 
     function advance(uint256 secondsForward) external {
         vm.warp(block.timestamp + bound(secondsForward, 1, 12 hours));
+    }
+
+    /// @dev The brief's proof check is OpenZeppelin's, where the empty proof verifies exactly the root. That is
+    /// the only claim that can succeed on the unmodified bytecode without the requester's leaves.
+    function claim(uint256 slot, uint256 actorSeed, uint8 input) external {
+        uint256 index = indices[slot % indices.length];
+        address actor = address(uint160(bound(actorSeed, 0x1000, 0x1003)));
+        // Root alone (twice as likely), a near miss of the root, or the root with a superfluous sibling.
+        bytes32 leaf = input % 4 == 2 ? ROOT ^ bytes32(uint256(1)) : ROOT;
+        bytes32[] memory proof = new bytes32[](input % 4 == 3 ? 1 : 0);
+
+        bytes4 expectedError;
+        if (block.timestamp < UNLOCK) expectedError = TimeLockMerkleDropH15.NotYetUnlocked.selector;
+        else if (block.timestamp >= EXPIRY) expectedError = TimeLockMerkleDropH15.DropExpired.selector;
+        else if (claimantOf[index] != address(0)) expectedError = TimeLockMerkleDropH15.AlreadyClaimed.selector;
+        else if (input % 4 > 1) expectedError = TimeLockMerkleDropH15.InvalidProof.selector;
+
+        vm.prank(actor);
+        (bool ok, bytes memory result) = address(VAULT).call(abi.encodeCall(VAULT.claim, (index, leaf, proof)));
+        if (expectedError != bytes4(0)) {
+            if (ok || result.length != 4 || bytes4(result) != expectedError) unexpectedOutcome = true;
+        } else if (!ok) {
+            unexpectedOutcome = true;
+        } else {
+            ++claims;
+            claimantOf[index] = actor;
+            claimedAtOf[index] = block.timestamp;
+        }
+    }
+
+    function indexCount() external view returns (uint256) {
+        return indices.length;
     }
 
     function sweep(bool asOwner, uint8 destination) external {
@@ -78,7 +122,7 @@ contract CustodyHandler is Test {
     }
 }
 
-/// @notice Exercise the unmodified vault with failed payments, callback deposits and retries.
+/// @notice Exercise the unmodified vault with claims, failed payments, callback deposits and retries.
 contract TimeLockMerkleDropH15CustodyTest is DropFixture {
     uint256 private constant BUDGET = 100 ether;
     address payable private treasury = payable(makeAddr("custody treasury"));
@@ -88,16 +132,17 @@ contract TimeLockMerkleDropH15CustodyTest is DropFixture {
     function setUp() public {
         live = new TimeLockMerkleDropH15();
         receiver = new RefundingReceiver();
-        handler = new CustodyHandler(live, OWNER, EXPIRES_AT, treasury, receiver);
+        handler = new CustodyHandler(live, OWNER, UNLOCK_AT, EXPIRES_AT, LIVE_ROOT, treasury, receiver);
         targetContract(address(handler));
         vm.deal(address(handler), BUDGET);
-        vm.warp(EXPIRES_AT - 1);
+        // Early enough that one run can cross the unlock, the window and the expiry.
+        vm.warp(UNLOCK_AT - 6 hours);
         handler.deposit(1 wei);
     }
 
     /// forge-config: default.invariant.runs = 128
     function invariant_OnlyAuthorizedPaymentsChangeCustody() public view {
-        assertFalse(handler.unexpectedOutcome(), "unexpected sweep or deposit result");
+        assertFalse(handler.unexpectedOutcome(), "unexpected claim, sweep or deposit result");
         assertEq(address(live).balance, handler.pending(), "vault");
         assertEq(treasury.balance, handler.treasuryPaid(), "treasury");
         assertEq(address(receiver).balance, handler.receiverPaid(), "net payment");
@@ -105,6 +150,22 @@ contract TimeLockMerkleDropH15CustodyTest is DropFixture {
         assertEq(
             address(handler).balance + address(live).balance + treasury.balance + address(receiver).balance, BUDGET
         );
+    }
+
+    /// forge-config: default.invariant.runs = 128
+    function invariant_ClaimsAreWrittenOnceAndSurviveSweeps() public view {
+        uint256 claimed;
+        for (uint256 i; i < handler.indexCount(); ++i) {
+            uint256 index = handler.indices(i);
+            address expected = handler.claimantOf(index);
+            (address claimant, bytes32 leaf, uint64 claimedAt) = live.claimRecord(index);
+            assertEq(claimant, expected, "claimant");
+            assertEq(claimedAt, handler.claimedAtOf(index), "claimedAt");
+            assertEq(leaf, expected == address(0) ? bytes32(0) : LIVE_ROOT, "leaf");
+            assertEq(live.isClaimed(index), expected != address(0), "bitmap");
+            if (expected != address(0)) ++claimed;
+        }
+        assertEq(claimed, handler.claims(), "an index was claimed twice");
     }
 
     /// @dev The owner can recover every remaining wei after any sequence, including a failed last payment.
@@ -116,9 +177,38 @@ contract TimeLockMerkleDropH15CustodyTest is DropFixture {
         live.sweepAfterExpiry(treasury);
         assertEq(address(live).balance, 0);
         assertEq(treasury.balance, beforeBalance + due);
+        invariant_ClaimsAreWrittenOnceAndSurviveSweeps();
+    }
+
+    /// @dev Walk every phase once, so the claim half of the handler is known to reach both outcomes.
+    function test_ClaimsOnProductionBytecodeAreIndependentOfCustody() public {
+        handler.claim(0, 0, 0); // locked
+        assertEq(handler.claims(), 0);
+
+        vm.warp(UNLOCK_AT);
+        handler.claim(0, 0, 2); // near miss
+        handler.claim(0, 0, 3); // superfluous sibling
+        assertEq(handler.claims(), 0);
+        handler.claim(0, 0, 0);
+        handler.claim(0, 1, 0); // duplicate
+        handler.sweep(true, 0); // window still open
+        vm.warp(EXPIRES_AT - 1);
+        handler.claim(4, 1, 0);
+        assertEq(handler.claims(), 2);
+
+        vm.warp(EXPIRES_AT);
+        handler.claim(1, 1, 0); // expired
+        handler.sweep(true, 0);
+        assertEq(handler.claims(), 2);
+        assertEq(treasury.balance, 1 wei);
+        assertEq(live.claimedBitMapWord(0), 1);
+        assertEq(live.claimedBitMapWord(type(uint256).max >> 8), uint256(1) << 255);
+        invariant_OnlyAuthorizedPaymentsChangeCustody();
+        invariant_ClaimsAreWrittenOnceAndSurviveSweeps();
     }
 
     function test_PartialRefundSurvivesRejectionAndCanBeSweptWithLateDeposits() public {
+        vm.warp(EXPIRES_AT - 1);
         handler.deposit(4 wei);
         handler.sweep(true, 0); // too early
         handler.advance(1);
