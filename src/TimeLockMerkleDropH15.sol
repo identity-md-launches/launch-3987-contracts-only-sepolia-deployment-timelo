@@ -139,11 +139,10 @@ contract TimeLockMerkleDropH15 is ReentrancyGuard {
     }
 
     /// @notice Whether `claim` would accept `leaf` with `proof`, ignoring the time window and the index.
-    /// @dev `MerkleProof.verify(proof, MERKLE_ROOT, leaf)`, except that an empty proof is never accepted:
-    /// with an empty proof OpenZeppelin's check degenerates to `leaf == MERKLE_ROOT`, and the root is public,
-    /// so accepting it would let anyone claim without knowing a single leaf of the tree.
+    /// @dev Exactly OpenZeppelin's `MerkleProof.verify(proof, MERKLE_ROOT, leaf)`. With an empty proof that
+    /// is `leaf == MERKLE_ROOT`: a one-leaf tree is claimable, and so is the public root of any larger tree.
     function verifyLeaf(bytes32 leaf, bytes32[] calldata proof) public pure returns (bool) {
-        return proof.length != 0 && MerkleProof.verify(proof, MERKLE_ROOT, leaf);
+        return MerkleProof.verify(proof, MERKLE_ROOT, leaf);
     }
 
     // ---------------------------------------------------------------------------------------------

@@ -323,22 +323,82 @@ contract TimeLockMerkleDropH15Test is DropFixture {
         assertTrue(drop.isClaimed(5));
     }
 
-    function test_Claim_RootItselfWithEmptyProofIsRejected() public {
+    /// @dev The brief's check is OpenZeppelin's, and with an empty proof that is `leaf == MERKLE_ROOT`.
+    /// So the root proves as its own leaf, on the production root as on any other, and nothing else does.
+    function test_Claim_EmptyProofIsOpenZeppelinsRootEqualsLeaf() public {
         vm.warp(UNLOCK_AT);
         bytes32[] memory none = new bytes32[](0);
 
-        // OpenZeppelin alone would accept the public root as its own "leaf".
         assertTrue(MerkleProof.verify(none, LIVE_ROOT, LIVE_ROOT));
+        assertTrue(live.verifyLeaf(LIVE_ROOT, none));
+        assertTrue(drop.verifyLeaf(testRoot, none));
 
-        assertFalse(live.verifyLeaf(LIVE_ROOT, none));
+        // Any other value with an empty proof is refused, including a genuine leaf and a near miss.
+        assertFalse(live.verifyLeaf(bytes32(uint256(LIVE_ROOT) ^ 1), none));
+        assertFalse(live.verifyLeaf(bytes32(0), none));
+        assertFalse(drop.verifyLeaf(LIVE_ROOT, none));
+        assertFalse(drop.verifyLeaf(leaves[0], none));
         vm.expectRevert(TimeLockMerkleDropH15.InvalidProof.selector);
-        live.claim(0, LIVE_ROOT, none);
+        live.claim(0, bytes32(uint256(LIVE_ROOT) ^ 1), none);
         _assertUnclaimed(live, 0);
 
-        assertFalse(drop.verifyLeaf(testRoot, none));
+        // The claim is recorded like any other, with the root as its leaf.
+        vm.expectEmit(true, true, true, true, address(live));
+        emit TimeLockMerkleDropH15.DropClaimed(DROP_HOUR, 0, alice, LIVE_ROOT, uint64(UNLOCK_AT));
+        vm.prank(alice);
+        live.claim(0, LIVE_ROOT, none);
+        assertTrue(live.isClaimed(0));
+        (address claimant, bytes32 leaf, uint64 claimedAt) = live.claimRecord(0);
+        assertEq(claimant, alice);
+        assertEq(leaf, LIVE_ROOT);
+        assertEq(claimedAt, UNLOCK_AT);
+
+        // It is still one claim per index, and still inside the window only.
+        vm.expectRevert(TimeLockMerkleDropH15.AlreadyClaimed.selector);
+        live.claim(0, LIVE_ROOT, none);
+        vm.warp(UNLOCK_AT - 1);
+        vm.expectRevert(TimeLockMerkleDropH15.NotYetUnlocked.selector);
+        live.claim(1, LIVE_ROOT, none);
+        vm.warp(EXPIRES_AT);
+        vm.expectRevert(TimeLockMerkleDropH15.DropExpired.selector);
+        live.claim(1, LIVE_ROOT, none);
+    }
+
+    /// @dev A tree with a single leaf has that leaf as its root, and the empty proof is its only proof.
+    function test_Claim_OneLeafTreeIsClaimableWithTheEmptyProof() public {
+        bytes32 onlyLeaf = keccak256("TLMD15 one-leaf tree");
+        TimeLockMerkleDropH15 single = _deployWithRoot(onlyLeaf);
+        bytes32[] memory none = new bytes32[](0);
+        assertTrue(single.verifyLeaf(onlyLeaf, none));
+
+        vm.warp(UNLOCK_AT - 1);
+        vm.expectRevert(TimeLockMerkleDropH15.NotYetUnlocked.selector);
+        single.claim(0, onlyLeaf, none);
+
+        vm.warp(UNLOCK_AT);
+        vm.prank(alice);
+        single.claim(0, onlyLeaf, none);
+        vm.warp(EXPIRES_AT - 1);
+        vm.prank(bob);
+        single.claim(1, onlyLeaf, none);
+
+        (address first,, uint64 firstAt) = single.claimRecord(0);
+        (address second, bytes32 secondLeaf, uint64 secondAt) = single.claimRecord(1);
+        assertEq(first, alice);
+        assertEq(firstAt, UNLOCK_AT);
+        assertEq(second, bob);
+        assertEq(secondLeaf, onlyLeaf);
+        assertEq(secondAt, EXPIRES_AT - 1);
+
+        vm.expectRevert(TimeLockMerkleDropH15.AlreadyClaimed.selector);
+        single.claim(1, onlyLeaf, none);
+        bytes32[] memory padded = new bytes32[](1);
+        padded[0] = onlyLeaf;
         vm.expectRevert(TimeLockMerkleDropH15.InvalidProof.selector);
-        drop.claim(0, testRoot, none);
-        _assertUnclaimed(drop, 0);
+        single.claim(2, onlyLeaf, padded);
+        vm.warp(EXPIRES_AT);
+        vm.expectRevert(TimeLockMerkleDropH15.DropExpired.selector);
+        single.claim(2, onlyLeaf, none);
     }
 
     function test_Claim_FixtureProofsDoNotWorkAgainstProductionRoot() public {
@@ -358,6 +418,8 @@ contract TimeLockMerkleDropH15Test is DropFixture {
         bytes32[] memory proof
     ) public {
         timestamp = bound(timestamp, UNLOCK_AT, EXPIRES_AT - 1);
+        // The one input known to verify without knowing the tree: the root itself with an empty proof.
+        vm.assume(proof.length != 0 || leaf != LIVE_ROOT);
         vm.warp(timestamp);
         assertFalse(live.verifyLeaf(leaf, proof));
         vm.expectRevert(TimeLockMerkleDropH15.InvalidProof.selector);
@@ -377,12 +439,34 @@ contract TimeLockMerkleDropH15Test is DropFixture {
         drop.claim(index, leaves[position], proof);
     }
 
-    function testFuzz_VerifyLeaf_IsOpenZeppelinVerifyMinusEmptyProofs(bytes32 leaf, bytes32[] memory proof)
+    function testFuzz_VerifyLeaf_IsOpenZeppelinVerify(bytes32 leaf, bytes32[] memory proof) public view {
+        assertEq(drop.verifyLeaf(leaf, proof), MerkleProof.verify(proof, testRoot, leaf));
+        assertEq(live.verifyLeaf(leaf, proof), MerkleProof.verify(proof, LIVE_ROOT, leaf));
+    }
+
+    function testFuzz_VerifyLeaf_EmptyProofAcceptsOnlyTheRoot(bytes32 leaf) public view {
+        bytes32[] memory none = new bytes32[](0);
+        assertEq(live.verifyLeaf(leaf, none), leaf == LIVE_ROOT);
+        assertEq(drop.verifyLeaf(leaf, none), leaf == testRoot);
+    }
+
+    /// @dev Every genuine proof of the fixture tree, and every prefix-truncation of it, agrees with
+    /// OpenZeppelin on both instances.
+    function testFuzz_VerifyLeaf_MatchesOpenZeppelinOnRealAndTruncatedProofs(uint256 position, uint256 keep)
         public
         view
     {
-        bool expected = proof.length != 0 && MerkleProof.verify(proof, testRoot, leaf);
-        assertEq(drop.verifyLeaf(leaf, proof), expected);
+        position = bound(position, 0, LEAF_COUNT - 1);
+        bytes32[] memory full = _proof(position);
+        keep = bound(keep, 0, full.length);
+        bytes32[] memory proof = new bytes32[](keep);
+        for (uint256 i; i < keep; ++i) {
+            proof[i] = full[i];
+        }
+        bool expected = MerkleProof.verify(proof, testRoot, leaves[position]);
+        assertEq(expected, keep == full.length);
+        assertEq(drop.verifyLeaf(leaves[position], proof), expected);
+        assertFalse(live.verifyLeaf(leaves[position], proof));
     }
 
     function testFuzz_VerifyLeaf_IgnoresTheClock(uint64 timestamp, uint256 position) public {
@@ -468,5 +552,31 @@ contract TimeLockMerkleDropH15Test is DropFixture {
             shorter[i] = proof[i + 1];
         }
         assertTrue(drop.verifyLeaf(inner, shorter));
+    }
+
+    /// @dev The top of the same ladder: the root is the last "inner node" and proves with no proof at all,
+    /// so anyone can take an index without knowing a leaf, from the first second of the window.
+    function test_Documented_RootClaimsAnyIndexWithoutALeaf() public {
+        vm.warp(UNLOCK_AT);
+        bytes32[] memory none = new bytes32[](0);
+        vm.startPrank(bob);
+        for (uint256 index; index < LEAF_COUNT; ++index) {
+            drop.claim(index, testRoot, none);
+        }
+        vm.stopPrank();
+
+        // The holder of a genuine leaf finds the index taken; a free index still works.
+        bytes32[] memory proof = _proof(3);
+        vm.prank(alice);
+        vm.expectRevert(TimeLockMerkleDropH15.AlreadyClaimed.selector);
+        drop.claim(3, leaves[3], proof);
+        vm.prank(alice);
+        drop.claim(LEAF_COUNT, leaves[3], proof);
+
+        // What tells the two apart is the recorded leaf, which consumers must compare with the leaf set.
+        (address taker, bytes32 takenWith,) = drop.claimRecord(3);
+        assertEq(taker, bob);
+        assertEq(takenWith, testRoot);
+        _assertClaimed(LEAF_COUNT, alice, leaves[3], UNLOCK_AT);
     }
 }

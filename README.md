@@ -89,16 +89,20 @@ event DropClaimed(
 These are the points where the brief left room or where the implementation is stricter than its wording.
 Each is covered by a test.
 
-1. **The root itself is not a claimable leaf.** `verifyLeaf` and `claim` use OpenZeppelin
-   `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` and additionally refuse an empty proof. With an empty proof
-   OpenZeppelin's check reduces to `leaf == MERKLE_ROOT`, and the root is public, so without this anyone could
-   claim any index with `claim(index, MERKLE_ROOT, [])` without knowing a single leaf. The consequence:
-   **the tree must have at least two leaves.** A one-leaf tree (root equal to its only leaf) could not be
-   claimed from this contract. If the Hour 15 tree is such a tree, do not launch this build; the check is
-   the `proof.length != 0` condition in `verifyLeaf`.
+1. **The proof check is OpenZeppelin's, with nothing added.** `verifyLeaf(leaf, proof)` returns
+   `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` and `claim` reverts `InvalidProof()` exactly when that is
+   false. With an empty proof OpenZeppelin's check is `leaf == MERKLE_ROOT`. So a tree with a single leaf
+   (root equal to that leaf) is claimable with the empty proof, and any client that predicts acceptance with
+   OpenZeppelin alone gets the contract's answer. The other side of the same rule is listed under "Limits of
+   the design": the root of a larger tree is accepted as a `leaf` too. Nothing in this repository establishes
+   how many leaves the Hour 15 tree has; the contract works for one leaf as for many.
 2. **The owner is a constant.** The brief requires zero constructor arguments, so the launch's owner
    (`0x293a101C65A367263141E0F354f1c6fCD190CEf3`) is baked in rather than passed in or taken from
-   `msg.sender` (which would be the launch factory). Ownership cannot be transferred or renounced.
+   `msg.sender` (which would be the launch factory). Ownership cannot be transferred or renounced. The
+   address is the owner the launch's terms give for this deployment; the brief itself names none. Because
+   it is not a constructor argument, the launch manifest's `$owner` substitution does not apply to it, so
+   the owner should compare `OWNER()` with their own wallet before sending ETH to the vault: only that
+   address can ever sweep.
 3. **ETH can be deposited.** The brief speaks of an optional native ETH balance, so the contract has a
    `receive()` function. There is no fallback and no other payable function.
 4. **Leaves arrive already hashed.** The contract takes `bytes32 leaf` as given, as the brief specifies, and
@@ -124,6 +128,16 @@ These follow from the requested interface and are not changed here.
 - **Inner nodes prove like leaves.** Any inner node of the tree verifies against the root with a shorter
   proof, and inner nodes become public with the first published proof. Consumers must compare the event's
   `leaf` with the genuine leaf set. `test_Documented_InnerNodeProvesLikeALeaf` shows the behaviour.
+- **The root proves like a leaf, with an empty proof.** `MERKLE_ROOT` is public, and
+  `claim(index, MERKLE_ROOT, [])` is accepted for any unclaimed index from `UNLOCK_AT` on, by anyone, without
+  knowing a leaf. This is OpenZeppelin's `MerkleProof.verify`, which the brief prescribes, and it is what
+  makes a one-leaf tree claimable. For a tree with two or more leaves such a claim is not a genuine one: it
+  shows in `DropClaimed` and `claimRecord` with `leaf == MERKLE_ROOT`, and it occupies the index for good.
+  `test_Documented_RootClaimsAnyIndexWithoutALeaf` shows the behaviour.
+- **A claim is not proof of knowledge.** Taken together: `DropClaimed` shows that someone presented bytes
+  that verify, not that the claimant knew a leaf, and nothing on chain reserves an index for anyone. Closing
+  this needs leaves that commit to the index and/or the claimant, recomputed inside `claim`, which depends on
+  the leaf encoding behind the fixed root and is the requester's decision; it is not done here.
 - **Indices are unbounded.** Any `uint256` index can be claimed once; the contract does not know how many
   slots the drop has.
 - **Time is `block.timestamp`.** A block proposer can shift it by a few seconds. A claim is accepted in the
@@ -201,7 +215,8 @@ What the brief asked the tests to prove, and where:
 | Revert at `EXPIRES_AT` | `test_Claim_RevertsExactlyAtExpiry`, `testFuzz_Claim_RevertsFromExpiryOn` |
 | `sweepAfterExpiry` gating | `test_Sweep_OwnerRevertsUntilExpiry`, `test_Sweep_OwnerSucceedsExactlyAtExpiry`, `test_Sweep_RevertsForNonOwner_BeforeAndAfterExpiry`, `testFuzz_Sweep_*` |
 | Reentrancy guard | `test_Sweep_ReentryIsBlockedByTheGuard`, `test_Sweep_ReentryThatBubblesUpFailsTheWholeSweep` |
-| Invalid proofs | `test_Claim_RevertsOnInvalidProof`, `test_Claim_RootItselfWithEmptyProofIsRejected`, `testFuzz_Claim_TamperedProofReverts`, `testFuzz_Claim_ArbitraryProofFailsAgainstProductionRoot` |
+| Invalid proofs | `test_Claim_RevertsOnInvalidProof`, `testFuzz_Claim_TamperedProofReverts`, `testFuzz_Claim_ArbitraryProofFailsAgainstProductionRoot` |
+| Proof check equals OpenZeppelin's, empty proof included | `test_Claim_EmptyProofIsOpenZeppelinsRootEqualsLeaf`, `test_Claim_OneLeafTreeIsClaimableWithTheEmptyProof`, `testFuzz_VerifyLeaf_IsOpenZeppelinVerify`, `testFuzz_VerifyLeaf_EmptyProofAcceptsOnlyTheRoot`, `testFuzz_VerifyLeaf_MatchesOpenZeppelinOnRealAndTruncatedProofs` |
 | Constructor never reverts on the clock | `test_Deploy_NeverRevertsOnTheClock`, `testFuzz_Deploy_AtAnyTimeOnAnyChainByAnyone` |
 
 Not covered: a valid claim against the production root itself (its leaves are not available here), and
